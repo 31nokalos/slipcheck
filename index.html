@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SlipCheck · What did your Solana swaps really cost?</title>
+    <meta name="description" content="Paste a Solana wallet: SlipCheck finds its DEX swaps on-chain and prices every fill against the CoinGecko on-chain market price at that minute." />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand"><img src="/favicon.svg" alt="" width="28" height="28" /> <b>SlipCheck</b><span class="tag">execution-quality report for Solana wallets</span></div>
+      <a class="cg-attr small" href="https://www.coingecko.com/en/api?utm_source=slipcheck&utm_medium=referral" target="_blank" rel="noopener">Data by CoinGecko API <img src="/coingecko-logo.svg" alt="CoinGecko" height="16" /></a>
+    </header>
+    <main>
+      <section class="hero">
+        <h1>What did your swaps <em>really</em> cost?</h1>
+        <p class="lead">SlipCheck reads a wallet's recent DEX swaps from Solana, prices every fill against the CoinGecko on-chain market price at that minute, and shows the hidden cost of slippage, price impact and likely MEV, with the uncertainty visible. Read-only: nothing to sign.</p>
+        <form id="form" class="inputrow" autocomplete="off">
+          <input id="wallet" name="wallet" placeholder="Solana wallet address" spellcheck="false" aria-label="Solana wallet address" />
+          <select id="limit" aria-label="How many recent transactions">
+            <option value="50">last 50 txs</option>
+            <option value="100">last 100 txs</option>
+            <option value="200">last 200 txs</option>
+          </select>
+          <button type="submit" class="primary" id="go">Analyze</button>
+        </form>
+        <div class="subrow">
+          <button type="button" id="demo" class="ghost">Try a demo wallet</button>
+          <button type="button" id="connect" class="ghost">Connect wallet (address only)</button>
+          <span id="walletmsg" class="muted"></span>
+        </div>
+      </section>
+      <section id="out"></section>
+      <details class="method" id="method">
+        <summary>Methodology, data sources and limitations</summary>
+        <div class="methodbody">
+          <h3>1. Finding swaps (Solana)</h3>
+          <p>We call <code>getSignaturesForAddress</code> for the last N transactions and <code>getTransaction</code> (jsonParsed) for each. A transaction counts as a swap when the wallet's <b>net</b> balances changed in exactly one asset down and one asset up. Token legs are the sum of the wallet's token accounts per mint; the SOL leg is the wallet's lamports plus its token accounts' lamports (so wrapping, unwrapping and token-account rent cancel out), with the network fee, Jito tips, other top-level SOL transfers (relay tips, app fees) and new-account rent added back. Failed transactions, transfers, liquidity actions, NFT buys and multi-asset transactions are ignored.</p>
+          <h3>2. Reference price (CoinGecko on-chain API)</h3>
+          <p>For the non-quote token we take its pools from CoinGecko (<code>/onchain/networks/solana/tokens/{token}/pools</code>), drop pools under $1k liquidity or created after the trade, and pick the highest 24h-volume pool, preferring one paired with the trade's own quote token (USDC, USDT or SOL). The reference is the <b>arrival price</b>: the close of the last 1-minute candle that ended before the trade's minute (<code>/pools/{pool}/ohlcv/minute?before_timestamp=…</code>). If the pool pairs the token with the trade's quote token, the price is read natively in that token (no USD conversion, so no FX noise in the bps). Otherwise both legs are priced in USD from CoinGecko and divided (a "cross" reference).</p>
+          <h3>3. Cost</h3>
+          <p>Fill price = quote amount / base amount, from the wallet's actual balance changes. Execution cost (bps) = (fill − reference) / reference for buys, (reference − fill) / reference for sells; positive means you did worse than the market price. USD cost = cost in quote units × the quote token's CoinGecko USD price at that minute. Network fee, priority fee and tips are reported separately as explicit fees. App/bot fees charged inside the swap program are part of the execution cost.</p>
+          <h3>4. Uncertainty</h3>
+          <p>A minute candle is not a tick. We show a band from the arrival price and the low/high of the trade's own minute, and the cost range that band implies (best case / worst case). A fill <b>outside</b> that band was worse than every market print in that minute, which is strong evidence of a bad fill or a sandwich. Trades we cannot price (no pool with data, stale reference over 60 min direct / 15 min cross, API error) are listed as <b>unpriced</b> and excluded from all totals.</p>
+          <h3>Limitations</h3>
+          <ul>
+            <li>Pool liquidity and 24h volume used for pool choice and "size vs pool" are today's values, not those at trade time.</li>
+            <li>The trade itself (if it went through the reference pool) is inside its own minute candle, so the band partly contains your own fill.</li>
+            <li>CoinGecko Demo plan: minute candles only for the last 180 days, ~30 calls/min (we cache and dedupe; large wallets take a minute or two).</li>
+            <li>Multi-hop routes are judged end-to-end (token in vs token out). Transactions that net more than two assets are skipped.</li>
+            <li>"Expected impact" is a naive constant-product estimate (2 × size / liquidity); concentrated-liquidity pools usually do better.</li>
+          </ul>
+        </div>
+      </details>
+    </main>
+    <footer>
+      <span>SlipCheck · built Dec 2026 · MIT · read-only, no keys, no signing</span>
+      <a class="cg-attr" href="https://www.coingecko.com/en/api?utm_source=slipcheck&utm_medium=referral" target="_blank" rel="noopener">Data by CoinGecko API <img src="/coingecko-logo.svg" alt="CoinGecko" height="18" /></a>
+    </footer>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

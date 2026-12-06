@@ -1,0 +1,31 @@
+{
+  "name": "slipcheck",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite --port 8796",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run",
+    "worker:dev": "npm run build && wrangler dev --port 8795",
+    "deploy": "npm run build && wrangler deploy",
+    "fixture": "node scripts/fetch-fixture.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261203.1",
+    "@types/node": "^26.6.11",
+    "playwright": "^1.65.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.171.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261201.1": true
+  },
+  "dependencies": {
+    "@wallet-standard/app": "^1.1.1"
+  }
+}
