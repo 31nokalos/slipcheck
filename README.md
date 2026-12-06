@@ -52,7 +52,7 @@ Cache API. Network: `solana`. Base `https://api.coingecko.com/api/v3`, header `x
 |---|---|---|
 | `GET /onchain/networks/solana/tokens/{token}/pools?sort=h24_volume_usd_desc&include=base_token,quote_token` | candidate reference pools (liquidity, 24h volume, creation time, pair), token symbols | 15 min |
 | `GET /onchain/networks/solana/pools/{pool}/ohlcv/minute?aggregate=1&before_timestamp=…&limit=1000&currency=token\|usd&token={token}` | arrival price + the trade minute's low/high; `currency=token` gives the price natively in the paired token (no FX noise), `currency=usd` for USD conversion and cross rates | 30 days for windows that ended > 10 min ago, else 30 s |
-| `GET /onchain/networks/solana/pools/{pool}/trades` | tick-level prints (last 24 h / 300 trades): the other trades in your trade's minute (own print removed) and the same-slot sandwich check | 2 min |
+| `GET /onchain/networks/solana/pools/{pool}/trades` | tick-level prints (last 24 h / 300 trades): the other trades in your trade's minute (own print removed) and the same-slot sandwich check | 5 min |
 | `GET /onchain/networks/solana/tokens/{token}/info` | risk column: trust score, mint/freeze authority, honeypot, holder concentration (top 10 traded tokens) | 1 h |
 
 Verified on the Demo plan (Dec 2026): all four work; minute OHLCV is limited to the last 180 days.

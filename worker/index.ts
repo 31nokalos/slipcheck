@@ -99,7 +99,7 @@ export default {
         }
         if (route === "trades") {
           // Last 24 h / 300 trades of a pool: tick-level prints for the own-print exclusion and the sandwich check.
-          return cached(`${origin}/api/cg/trades/${id}`, ctx, async () => ({ res: await coingecko(env, `/onchain/networks/solana/pools/${id}/trades`), ttl: 120 }));
+          return cached(`${origin}/api/cg/trades/${id}`, ctx, async () => ({ res: await coingecko(env, `/onchain/networks/solana/pools/${id}/trades`), ttl: 300 }));
         }
         if (route === "info") {
           return cached(`${origin}/api/cg/info/${id}`, ctx, async () => ({ res: await coingecko(env, `/onchain/networks/solana/tokens/${id}/info`), ttl: 3600 }));
