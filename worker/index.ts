@@ -97,6 +97,10 @@ export default {
             ttl: 900,
           }));
         }
+        if (route === "trades") {
+          // Last 24 h / 300 trades of a pool: tick-level prints for the own-print exclusion and the sandwich check.
+          return cached(`${origin}/api/cg/trades/${id}`, ctx, async () => ({ res: await coingecko(env, `/onchain/networks/solana/pools/${id}/trades`), ttl: 120 }));
+        }
         if (route === "info") {
           return cached(`${origin}/api/cg/info/${id}`, ctx, async () => ({ res: await coingecko(env, `/onchain/networks/solana/tokens/${id}/info`), ttl: 3600 }));
         }
@@ -128,6 +132,15 @@ export default {
           const opts: Record<string, unknown> = { limit, commitment: "confirmed" };
           if (before) opts.before = before;
           return cached(`${origin}/api/rpc/sigs/${id}?limit=${limit}&before=${before ?? ""}`, ctx, async () => ({ res: await rpc(env, "getSignaturesForAddress", [id, opts]), ttl: 15 }));
+        }
+        if (route === "block") {
+          // Ordered signatures of a block (to verify front-run < victim < back-run); fallback for the browser.
+          const slot = Number(id);
+          if (!Number.isInteger(slot) || slot <= 0) return json({ error: "bad slot" }, 400);
+          return cached(`${origin}/api/rpc/block/${slot}`, ctx, async () => ({
+            res: await rpc(env, "getBlock", [slot, { transactionDetails: "signatures", rewards: false, maxSupportedTransactionVersion: 0, commitment: "confirmed" }]),
+            ttl: 86400,
+          }));
         }
         if (route === "tx") {
           if (!SIG.test(id)) return json({ error: "bad signature" }, 400);

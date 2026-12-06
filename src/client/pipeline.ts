@@ -4,6 +4,7 @@
 import { cgGet, pool, rpcDirect, rpcGet } from "./api";
 import { extractSwap, type ParsedTx } from "../core/extract";
 import { parseInfo, parseOhlcv, parsePools, type TokenMeta, type TokenRisk } from "../core/coingecko";
+import { feedCovers, otherPrintsInMinute, parseTrades, sandwichCheck, type PoolTrade } from "../core/mev";
 import {
   MAX_REF_AGE_CROSS_SEC,
   MAX_REF_AGE_DIRECT_SEC,
@@ -25,12 +26,14 @@ import type { TradeRow } from "../core/report";
 import { SOL_MINT, USDC_MINT, USDT_MINT, shortId } from "../core/programs";
 
 export interface Progress {
-  phase: "idle" | "signatures" | "transactions" | "pricing" | "risk" | "done" | "error";
+  phase: "idle" | "signatures" | "transactions" | "pricing" | "prints" | "risk" | "done" | "error";
   sigTotal: number;
   sigFailed: number;
   txDone: number;
   txTotal: number;
   ignored: number;
+  /** Transactions that could not be fetched at all (RPC errors) — not the same as "not a swap". */
+  fetchFailed: number;
   error?: string;
 }
 
@@ -54,6 +57,16 @@ const KNOWN: Record<string, TokenMeta> = {
 const OHLCV_LIMIT = 1000;
 const RISK_INFO_MAX = 10;
 
+interface PriceCtx {
+  s: Series;
+  choice: PoolChoice;
+  qUsd: Reference | null;
+  sol: Reference | null;
+}
+
+/** CoinGecko's pool trade feed covers about the last 24 h (max 300 trades). */
+const TRADE_FEED_MAX_AGE_SEC = 23 * 3600;
+
 interface Series {
   candles: Map<number, Candle>;
   windows: { from: number; to: number }[];
@@ -63,6 +76,7 @@ interface Series {
 export class Analysis {
   state: AnalysisState;
   private series = new Map<string, Series>();
+  private ctx = new Map<TradeRow, PriceCtx>();
   private poolReq = new Map<string, Promise<PoolInfo[]>>();
   private cancelled = false;
 
@@ -70,7 +84,7 @@ export class Analysis {
     this.state = {
       wallet,
       rows: [],
-      progress: { phase: "idle", sigTotal: 0, sigFailed: 0, txDone: 0, txTotal: 0, ignored: 0 },
+      progress: { phase: "idle", sigTotal: 0, sigFailed: 0, txDone: 0, txTotal: 0, ignored: 0, fetchFailed: 0 },
       symbols: new Map(Object.entries(KNOWN)),
       risk: new Map(),
       pools: new Map(),
@@ -114,7 +128,7 @@ export class Analysis {
         ).catch(() => null);
         st.progress.txDone++;
         if (!tx) {
-          st.progress.ignored++;
+          st.progress.fetchFailed++;
         } else {
           const r = extractSwap(tx, st.wallet, s.signature);
           if (r.status === "swap") {
@@ -134,6 +148,11 @@ export class Analysis {
       st.progress.phase = "pricing";
       this.emit();
       await this.priceAll();
+      if (this.cancelled) return;
+
+      st.progress.phase = "prints";
+      this.emit();
+      await this.checkPrints();
       if (this.cancelled) return;
 
       st.progress.phase = "risk";
@@ -272,43 +291,109 @@ export class Analysis {
         const currency = choice.direct ? "token" : "usd";
         const s = await this.ensure(`${choice.pool.address}|${mint}|${currency}`, choice.pool.address, mint, currency, times);
         for (const r of prs) {
-          const t = r.swap.blockTime;
           if (s.failed) {
             this.unpriced(r, `CoinGecko OHLCV unavailable (${s.failed.slice(0, 80)})`);
             continue;
           }
-          const baseRef = this.ref(s, t);
-          const qUsd = quoteUsdCache.get(r.o.quote.mint)?.get(t) ?? null;
-          const sol = solUsd.get(t) ?? null;
-          if (!baseRef) {
-            this.unpriced(r, "no CoinGecko candle before this trade in the reference pool");
-            continue;
-          }
-          if (!qUsd) {
-            this.unpriced(r, `no USD reference for ${r.quoteSymbol} at this minute`);
-            continue;
-          }
-          let ref: Reference;
-          if (choice.direct) ref = baseRef;
-          else ref = crossReference(baseRef, qUsd);
-          const maxAge = choice.direct ? MAX_REF_AGE_DIRECT_SEC : MAX_REF_AGE_CROSS_SEC;
-          if (ref.ageSec > maxAge) {
-            this.unpriced(r, `reference price is stale (last market trade ${Math.round(ref.ageSec / 60)} min before)`);
-            continue;
-          }
-          if (implausible(r.o.fill, ref)) {
-            this.unpriced(r, "fill is > 25% away from every market price in that minute: likely not a market swap, excluded");
-            continue;
-          }
-          r.metrics = computeMetrics({ o: r.o, ref, quoteUsd: qUsd.price, solUsd: sol?.price ?? null, swap: r.swap, poolReserveUsd: choice.pool.reserveUsd, allowanceBps: feeAllowanceBps(r.swap.route) });
-          r.pool = choice;
-          r.method = choice.direct ? "direct" : "cross";
-          r.refAgeSec = ref.ageSec;
-          r.status = "priced";
-          r.reason = undefined;
+          const t = r.swap.blockTime;
+          const ctx: PriceCtx = { s, choice, qUsd: quoteUsdCache.get(r.o.quote.mint)?.get(t) ?? null, sol: solUsd.get(t) ?? null };
+          this.ctx.set(r, ctx);
+          this.priceRow(r, ctx, null);
         }
         this.emit();
       }
+    }
+  }
+
+  /** Price one trade from its series; `otherPrints` (tick-level, own trade removed) refines the band when known. */
+  private priceRow(r: TradeRow, ctx: PriceCtx, otherPrints: number[] | null) {
+    const { s, choice, qUsd, sol } = ctx;
+    const t = r.swap.blockTime;
+    const ownPrintInPool = r.swap.accounts.includes(choice.pool.address);
+    r.ownPrintInPool = ownPrintInPool;
+    const baseRef = referenceAt([...s.candles.values()], t, -Infinity, { ownPrintInCandle: ownPrintInPool, otherPrints });
+    if (!baseRef) return this.unpriced(r, "no CoinGecko candle before this trade in the reference pool");
+    if (!qUsd) return this.unpriced(r, `no USD reference for ${r.quoteSymbol} at this minute`);
+    const ref: Reference = choice.direct ? baseRef : crossReference(baseRef, qUsd);
+    const metrics = computeMetrics({
+      o: r.o,
+      ref,
+      quoteUsd: qUsd.price,
+      solUsd: sol?.price ?? null,
+      swap: r.swap,
+      poolReserveUsd: choice.pool.reserveUsd,
+      allowanceBps: feeAllowanceBps(r.swap.route),
+    });
+    r.pool = choice;
+    r.method = choice.direct ? "direct" : "cross";
+    r.refAgeSec = ref.ageSec;
+    r.bandSource = ref.bandSource;
+    const maxAge = choice.direct ? MAX_REF_AGE_DIRECT_SEC : MAX_REF_AGE_CROSS_SEC;
+    if (ref.ageSec > maxAge) {
+      r.excludedMetrics = metrics;
+      return this.unpriced(r, `reference price is stale (last market trade ${Math.round(ref.ageSec / 60)} min before); excluded from totals`);
+    }
+    if (implausible(r.o.fill, ref)) {
+      r.excludedMetrics = metrics;
+      return this.unpriced(r, "fill is > 25% away from every market price around it: likely not a market swap; excluded from totals");
+    }
+    r.metrics = metrics;
+    r.excludedMetrics = undefined;
+    r.status = "priced";
+    r.reason = undefined;
+  }
+
+  /**
+   * Tick-level pass for trades that went through the reference pool in the last 24 h: CoinGecko's trade feed gives
+   * the other prints of that minute (own trade removed) and lets us check the slot for a sandwich.
+   */
+  private async checkPrints() {
+    const now = Math.floor(Date.now() / 1000);
+    const byPool = new Map<string, TradeRow[]>();
+    for (const r of this.state.rows) {
+      const ctx = this.ctx.get(r);
+      if (!ctx || !r.ownPrintInPool) {
+        r.mev = { status: "not-checked", note: ctx ? "routed through other pools than CoinGecko's reference pool" : "not priced" };
+        continue;
+      }
+      if (now - r.swap.blockTime > TRADE_FEED_MAX_AGE_SEC) {
+        r.mev = { status: "not-checked", note: "older than CoinGecko's 24 h trade feed" };
+        continue;
+      }
+      const addr = ctx.choice.pool.address;
+      byPool.set(addr, [...(byPool.get(addr) ?? []), r]);
+    }
+    this.emit();
+    for (const [addr, rows] of byPool) {
+      if (this.cancelled) return;
+      let trades: PoolTrade[] = [];
+      try {
+        trades = parseTrades(await cgGet<unknown>(`/api/cg/trades/${addr}`));
+      } catch {
+        for (const r of rows) r.mev = { status: "not-checked", note: "CoinGecko trade feed unavailable" };
+        continue;
+      }
+      for (const r of rows) {
+        const ctx = this.ctx.get(r)!;
+        if (!feedCovers(trades, r.swap.blockTime)) {
+          r.mev = { status: "not-checked", note: "pool too busy: trade is older than the last 300 trades in CoinGecko's feed" };
+          continue;
+        }
+        if (ctx.choice.direct) this.priceRow(r, ctx, otherPrintsInMinute(trades, r.o.base.mint, r.swap.blockTime, r.swap.signature));
+        const victim = { tx: r.swap.signature, slot: r.swap.slot, wallet: r.swap.wallet, baseMint: r.o.base.mint, side: r.o.side };
+        let res = sandwichCheck(trades, victim);
+        if (res.status === "same-slot-pattern") {
+          // verify the order inside the block: front-run < victim < back-run
+          const order = await rpcDirect<{ signatures?: string[] } | null>(
+            "getBlock",
+            [r.swap.slot, { transactionDetails: "signatures", rewards: false, maxSupportedTransactionVersion: 0, commitment: "confirmed" }],
+            `/api/rpc/block/${r.swap.slot}`,
+          ).catch(() => null);
+          if (order?.signatures?.length) res = sandwichCheck(trades, victim, order.signatures);
+        }
+        r.mev = res;
+      }
+      this.emit();
     }
   }
 

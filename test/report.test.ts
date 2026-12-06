@@ -18,7 +18,10 @@ function row(opts: { usdcPaid: number; tokens: number; ref: number; venue?: stri
     baseFeeLamports: 5000,
     priorityFeeLamports: 5000,
     jitoTipLamports: 0,
-    otherTransferLamports: 0,
+    walletSold: { mint: USDC_MINT, raw: "0", decimals: 6, amount: opts.usdcPaid },
+    walletBought: { mint: TOKEN, raw: "0", decimals: 6, amount: opts.tokens },
+    outsideFees: [],
+    accounts: [],
     rentDepositLamports: 0,
     venue: opts.venue ?? "Jupiter",
     route: [],
@@ -30,7 +33,7 @@ function row(opts: { usdcPaid: number; tokens: number; ref: number; venue?: stri
   const r: TradeRow = { swap, o, baseSymbol: "TKN", quoteSymbol: "USDC", status: opts.status ?? "priced" };
   if (r.status === "priced") {
     const [low, high] = opts.band ?? [opts.ref, opts.ref];
-    const ref: Reference = { price: opts.ref, low, high, candleTs: 0, ageSec: 10, hasTradeMinute: true };
+    const ref: Reference = { price: opts.ref, low, high, candleTs: 0, ageSec: 10, hasTradeMinute: true, bandSource: "candle" };
     r.metrics = computeMetrics({ o, ref, quoteUsd: 1, solUsd: 100, swap, poolReserveUsd: opts.reserve === undefined ? 1e6 : opts.reserve });
   } else r.reason = "test";
   return r;
@@ -104,24 +107,52 @@ describe("groupBy / worst", () => {
 });
 
 describe("advice", () => {
-  it("flags large-vs-pool trades costing more, with the numbers", () => {
-    const rows = [
+  it("flags large-vs-pool trades costing more, with the numbers, only with >= 5 trades per group", () => {
+    const big = () => [
       row({ usdcPaid: 1050, tokens: 1000, ref: 1, reserve: 50_000 }), // 2% of pool, 500 bps
       row({ usdcPaid: 1040, tokens: 1000, ref: 1, reserve: 50_000 }), // 400 bps
-      row({ usdcPaid: 101, tokens: 100, ref: 1, reserve: 1e6 }), // 100 bps
-      row({ usdcPaid: 101, tokens: 100, ref: 1, reserve: 1e6 }),
     ];
-    const a = advice(rows);
-    expect(a[0]).toMatch(/≥ 1% of the pool's liquidity cost you 450 bps vs 100 bps/);
-    expect(a[0]).toMatch(/4\.5×/);
+    const small = () => [row({ usdcPaid: 101, tokens: 100, ref: 1, reserve: 1e6 }), row({ usdcPaid: 101, tokens: 100, ref: 1, reserve: 1e6 })];
+    // 2 vs 2 trades: too few, no size advice
+    expect(advice([...big(), ...small()]).join(" ")).not.toMatch(/pool's liquidity/);
+    // 6 vs 6 trades
+    const rows = [...big(), ...big(), ...big(), ...small(), ...small(), ...small()];
+    const a = advice(rows).find((x) => /pool's liquidity/.test(x))!;
+    expect(a).toMatch(/measured against today's pool liquidity\) cost you 450 bps vs 100 bps/);
+    expect(a).toMatch(/4\.5×/);
+    expect(a).toMatch(/6 vs 6 trades/);
   });
-  it("flags outside-band fills", () => {
+  it("reports fills worse than all other prints without calling them MEV", () => {
     const rows = [
       row({ usdcPaid: 110, tokens: 100, ref: 1, band: [0.99, 1.01] }),
       row({ usdcPaid: 100, tokens: 100, ref: 1, band: [0.99, 1.01] }),
       row({ usdcPaid: 100.5, tokens: 100, ref: 1, band: [0.99, 1.01] }),
     ];
-    expect(advice(rows).join(" ")).toMatch(/1 of 3 fills were worse than every market price/);
+    const text = advice(rows).join(" ");
+    expect(text).toMatch(/1 of 3 fills were worse than all other market prints/);
+    expect(text).not.toMatch(/sandwich/i);
+  });
+  it("sandwich advice only when the same-slot check found one", () => {
+    const rows = [row({ usdcPaid: 105, tokens: 100, ref: 1 }), row({ usdcPaid: 100, tokens: 100, ref: 1 }), row({ usdcPaid: 100, tokens: 100, ref: 1 })];
+    rows[0].mev = { status: "sandwiched", attacker: "X", frontTx: "f", backTx: "b" };
+    rows[1].mev = { status: "none-found" };
+    expect(advice(rows)[0]).toMatch(/^1 trade\(s\) were sandwiched/);
+    const t = totals(rows);
+    expect([t.sandwiched, t.sandwichChecked]).toEqual([1, 2]);
+  });
+  it("excluded trades are counted with notional and worst case", () => {
+    const ok = row({ usdcPaid: 101, tokens: 100, ref: 1, band: [0.99, 1.01] });
+    const ex = row({ usdcPaid: 150, tokens: 100, ref: 1 });
+    ex.excludedMetrics = ex.metrics;
+    ex.metrics = undefined;
+    ex.status = "unpriced";
+    const t = totals([ok, ex]);
+    expect(t.priced).toBe(1);
+    expect(t.excluded).toBe(1);
+    expect(t.excludedNotionalUsd).toBeCloseTo(100, 9);
+    expect(t.excludedCostUsd).toBeCloseTo(50, 9);
+    expect(t.worstInclExcludedUsd).toBeCloseTo(ok.metrics!.costUsdWorst + 50, 9);
+    expect(t.costUsd).toBeCloseTo(1, 9); // totals stay clean
   });
   it("says nothing on fewer than 3 priced trades", () => {
     expect(advice([row({ usdcPaid: 200, tokens: 100, ref: 1 })])).toEqual([]);

@@ -92,23 +92,50 @@ export interface Reference {
   candleTs: number;
   /** Seconds between the end of the reference candle and the trade. */
   ageSec: number;
-  /** Uncertainty band: min/max of the arrival close and the trade-minute candle's low/high. */
+  /** Uncertainty band around the reference (see bandSource). Always contains `price`. */
   low: number;
   high: number;
-  /** Whether a candle exists for the trade's own minute. */
+  /** True when the band contains independent market prints from the trade's own minute. */
   hasTradeMinute: boolean;
+  /**
+   * other-prints: tick-level trades of the same minute from CoinGecko, the wallet's own trade removed;
+   * candle: the trade minute's low/high (only when the wallet's trade did not go through this pool);
+   * age-widened: no independent print in the trade minute, band = arrival ± typical 1-min move × sqrt(age).
+   */
+  bandSource: "other-prints" | "candle" | "age-widened";
 }
 
 export function minuteOf(t: number): number {
   return Math.floor(t / 60) * 60;
 }
 
+/** Robust 1-minute volatility (log returns, MAD × 1.4826) from up to `n` candles before `beforeTs`. */
+export function minuteVolatility(candles: Candle[], beforeTs: number, n = 30): number {
+  const cs = candles.filter((c) => c[0] < beforeTs && c[4] > 0).sort((x, y) => x[0] - y[0]).slice(-(n + 1));
+  const rets: number[] = [];
+  for (let i = 1; i < cs.length; i++) rets.push(Math.abs(Math.log(cs[i][4] / cs[i - 1][4])));
+  if (rets.length < 3) return 0;
+  rets.sort((x, y) => x - y);
+  const m = rets.length >> 1;
+  const med = rets.length % 2 ? rets[m] : (rets[m - 1] + rets[m]) / 2;
+  return 1.4826 * med;
+}
+
+/** Cap for the age-widened half-width. */
+export const MAX_AGE_WIDENING = 0.2;
+
+export interface ReferenceOptions {
+  /** The wallet's trade went through this pool, so the trade-minute candle contains its own print. */
+  ownPrintInCandle?: boolean;
+  /** Prices of OTHER trades in this pool during the trade's minute (quote per base), own trade removed. */
+  otherPrints?: number[] | null;
+}
+
 /**
  * Arrival reference for a trade at unix time `t` from candles (any order).
- * `candlesCoverFrom`: the earliest timestamp from which the candle set is known to be complete
- * (no missing candles after it); if the arrival candle could be older than that, we cannot know it.
+ * `coverFrom`: the earliest timestamp from which the candle set is known to be complete.
  */
-export function referenceAt(candles: Candle[], t: number, coverFrom = -Infinity): Reference | null {
+export function referenceAt(candles: Candle[], t: number, coverFrom = -Infinity, opts: ReferenceOptions = {}): Reference | null {
   const m = minuteOf(t);
   let arrival: Candle | null = null;
   let tradeMin: Candle | null = null;
@@ -119,13 +146,33 @@ export function referenceAt(candles: Candle[], t: number, coverFrom = -Infinity)
   if (!arrival || arrival[0] < coverFrom) return null;
   const price = arrival[4];
   if (!(price > 0)) return null;
+  const ageSec = t - (arrival[0] + 60);
   let low = price;
   let high = price;
-  if (tradeMin) {
+  let hasTradeMinute = false;
+  let bandSource: Reference["bandSource"] = "age-widened";
+  if (opts.otherPrints) {
+    const ps = opts.otherPrints.filter((x) => x > 0 && Number.isFinite(x));
+    if (ps.length) {
+      low = Math.min(low, ...ps);
+      high = Math.max(high, ...ps);
+      hasTradeMinute = true;
+      bandSource = "other-prints";
+    }
+  } else if (tradeMin && !opts.ownPrintInCandle) {
     low = Math.min(low, tradeMin[3]);
     high = Math.max(high, tradeMin[2]);
+    hasTradeMinute = true;
+    bandSource = "candle";
   }
-  return { price, candleTs: arrival[0], ageSec: t - (arrival[0] + 60), low, high, hasTradeMinute: !!tradeMin };
+  if (!hasTradeMinute) {
+    // No independent print in the trade's minute: the arrival price is up to `age` old, so widen the band by the
+    // pool's typical 1-minute move scaled with sqrt(minutes elapsed since the arrival candle opened).
+    const w = Math.min(MAX_AGE_WIDENING, minuteVolatility(candles, m) * Math.sqrt(Math.max(1, (t - arrival[0]) / 60)));
+    low = price * (1 - w);
+    high = price * (1 + w);
+  }
+  return { price, candleTs: arrival[0], ageSec, low, high, hasTradeMinute, bandSource };
 }
 
 /** Divide two references (base-in-USD / quote-in-USD) into a cross reference in quote units. */
@@ -138,6 +185,7 @@ export function crossReference(baseUsd: Reference, quoteUsd: Reference): Referen
     low: baseUsd.low / quoteUsd.high,
     high: baseUsd.high / quoteUsd.low,
     hasTradeMinute: baseUsd.hasTradeMinute && quoteUsd.hasTradeMinute,
+    bandSource: baseUsd.bandSource === quoteUsd.bandSource ? baseUsd.bandSource : "age-widened",
   };
 }
 
@@ -188,16 +236,22 @@ export interface TradeMetrics {
   costUsdBest: number;
   costUsdWorst: number;
   /**
-   * Fill was worse than every market print in the band (arrival close + the trade minute's low/high) by more than
-   * the venue's fee allowance. Only set when a candle exists for the trade's own minute.
+   * Fill was worse than every OTHER market print around it (arrival close + independent prints of the trade's
+   * minute, own print removed) by more than the fee allowance. This can be pool fees, price impact or MEV;
+   * it is not a sandwich verdict (see the separate same-slot sandwich check). Only set with independent prints.
    */
   outsideBand: boolean;
   /** How far (bps) the fill was beyond the worst band edge; <= 0 means inside the band. */
   beyondBandBps: number;
-  feesUsd: number;
-  networkFeeUsd: number;
-  priorityFeeUsd: number;
-  tipsUsd: number;
+  /** Network + priority + Jito tips in USD; null if no SOL price was available. */
+  feesUsd: number | null;
+  networkFeeUsd: number | null;
+  priorityFeeUsd: number | null;
+  tipsUsd: number | null;
+  /** Fees paid outside the pool (app/frontend/referral, protocol/creator vaults, relay tips); null if not valued. */
+  outsideFeeUsd: number | null;
+  /** Execution cost + outside-pool fees (what the wallet lost vs market before network fees). */
+  allInCostUsd: number | null;
   /** Trade notional as a fraction of the reference pool's current liquidity (reserve_in_usd). */
   poolShare: number | null;
   /** Naive constant-product price impact for that size: 2 * notional / reserve, in bps. */
@@ -209,16 +263,16 @@ export interface MetricsInput {
   ref: Reference; // in quote units per base
   quoteUsd: number; // USD per 1 quote unit at the reference time
   solUsd: number | null; // USD per SOL for fee conversion
-  swap: Pick<Swap, "baseFeeLamports" | "priorityFeeLamports" | "jitoTipLamports" | "otherTransferLamports">;
+  swap: Pick<Swap, "baseFeeLamports" | "priorityFeeLamports" | "jitoTipLamports"> & Partial<Pick<Swap, "outsideFees">>;
   poolReserveUsd: number | null;
   /** Fee allowance (bps) before a fill beyond the band is flagged; see feeAllowanceBps(). */
   allowanceBps?: number;
 }
 
 /**
- * CoinGecko's on-chain prices are computed from pool trade amounts, which exclude fees taken outside the pool
- * curve (protocol/creator/app fees). A fill can therefore sit slightly outside the band without any MEV.
- * Pump.fun's bonding curve charges ~1.25% outside the curve; elsewhere 50 bps covers protocol + app fees.
+ * Fill prices are pool-side (outside-pool fees removed), but venues differ in whether CoinGecko's print includes
+ * the pool's own fee (e.g. Raydium CPMM prints include it, Meteora DAMM v2 prints exclude it) and Pump.fun's
+ * bonding curve takes ~1.25% on sells inside the curve. The allowance absorbs these before a fill is flagged.
  */
 export function feeAllowanceBps(route: string[]): number {
   return route.includes("Pump.fun") ? 130 : 50;
@@ -235,10 +289,18 @@ export function computeMetrics({ o, ref, quoteUsd, solUsd, swap, poolReserveUsd,
   const rBest = o.side === "buy" ? ref.high : ref.low;
   const rWorst = o.side === "buy" ? ref.low : ref.high;
   const notionalUsd = b * ref.price * quoteUsd;
-  const lam = (x: number) => (solUsd == null ? 0 : (x / 1e9) * solUsd);
+  const lam = (x: number) => (solUsd == null ? null : (x / 1e9) * solUsd);
   const networkFeeUsd = lam(swap.baseFeeLamports);
   const priorityFeeUsd = lam(swap.priorityFeeLamports);
-  const tipsUsd = lam(swap.jitoTipLamports + swap.otherTransferLamports);
+  const tipsUsd = lam(swap.jitoTipLamports);
+  let outsideFeeUsd: number | null = 0;
+  for (const f of swap.outsideFees ?? []) {
+    let v: number | null = null;
+    if (f.mint === o.quote.mint) v = f.amount * quoteUsd;
+    else if (f.mint === o.base.mint) v = f.amount * ref.price * quoteUsd;
+    else if (f.mint === SOL_MINT && solUsd != null) v = f.amount * solUsd;
+    outsideFeeUsd = v == null || outsideFeeUsd == null ? null : outsideFeeUsd + v;
+  }
   // distance beyond the worst band edge, in bps of that edge (positive = worse than every print)
   const beyondBandBps = o.side === "buy" ? (o.fill / ref.high - 1) * 1e4 : (1 - o.fill / ref.low) * 1e4;
   const outsideBand = ref.hasTradeMinute && beyondBandBps > allowanceBps;
@@ -258,10 +320,12 @@ export function computeMetrics({ o, ref, quoteUsd, solUsd, swap, poolReserveUsd,
     costUsdWorst: costQuote(rWorst) * quoteUsd,
     outsideBand,
     beyondBandBps,
-    feesUsd: networkFeeUsd + priorityFeeUsd + tipsUsd,
+    feesUsd: networkFeeUsd == null || priorityFeeUsd == null || tipsUsd == null ? null : networkFeeUsd + priorityFeeUsd + tipsUsd,
     networkFeeUsd,
     priorityFeeUsd,
     tipsUsd,
+    outsideFeeUsd,
+    allInCostUsd: outsideFeeUsd == null ? null : costQuote(ref.price) * quoteUsd + outsideFeeUsd,
     poolShare,
     expectedImpactBps: poolShare == null ? null : 2 * poolShare * 1e4,
   };

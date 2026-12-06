@@ -5,6 +5,7 @@ import {
   computeMetrics,
   crossReference,
   feeAllowanceBps,
+  minuteVolatility,
   implausible,
   distanceOutsideBandBps,
   minuteOf,
@@ -23,7 +24,7 @@ import type { Leg } from "../src/core/extract";
 const load = (n: string) => JSON.parse(readFileSync(new URL(`./fixtures/${n}.json`, import.meta.url), "utf8"));
 const leg = (mint: string, amount: number, decimals = 6): Leg => ({ mint, amount, decimals, raw: String(Math.round(amount * 10 ** decimals)) });
 const TOKEN = "5xpFkGq6bQ7YdBu55UNcqv75XUH3KMA5FqqtMgSupump";
-const noFees = { baseFeeLamports: 0, priorityFeeLamports: 0, jitoTipLamports: 0, otherTransferLamports: 0 };
+const noFees = { baseFeeLamports: 0, priorityFeeLamports: 0, jitoTipLamports: 0 };
 
 describe("orient", () => {
   it("SOL -> token is a BUY of the token priced in SOL", () => {
@@ -126,17 +127,31 @@ describe("referenceAt (arrival price) on real CoinGecko minute candles", () => {
     const oldest = Math.min(...candles.map((c) => c[0]));
     expect(referenceAt(candles, oldest + 5)).toBeNull();
   });
-  it("band without a trade-minute candle collapses to the reference", () => {
+  it("without any history for a volatility estimate, the band stays at the reference", () => {
     const cs: Candle[] = [[600, 1, 1.2, 0.9, 1.1, 5]];
     const r = referenceAt(cs, 725)!; // minute 720, arrival 600 (gap at 660)
-    expect(r).toMatchObject({ price: 1.1, low: 1.1, high: 1.1, hasTradeMinute: false, ageSec: 725 - 660 });
+    expect(r).toMatchObject({ price: 1.1, low: 1.1, high: 1.1, hasTradeMinute: false, ageSec: 725 - 660, bandSource: "age-widened" });
+  });
+  it("without a trade-minute print the band widens with the reference age (typical 1-min move × sqrt(minutes))", () => {
+    // closes alternate ±1% -> |log return| ≈ 0.00995 each, sigma = 1.4826 × 0.00995
+    const cs: Candle[] = [];
+    for (let i = 0; i < 20; i++) cs.push([i * 60, 1, 1, 1, i % 2 ? 1.01 : 1, 1]);
+    const sigma = 1.4826 * Math.log(1.01);
+    expect(minuteVolatility(cs, 20 * 60)).toBeCloseTo(sigma, 9);
+    // trade 4 minutes after the arrival candle opened (arrival = candle 19 at 1140, trade at 1380)
+    const r = referenceAt(cs, 1380)!;
+    expect(r.candleTs).toBe(1140);
+    const w = sigma * Math.sqrt(4);
+    expect(r.low).toBeCloseTo(1.01 * (1 - w), 9);
+    expect(r.high).toBeCloseTo(1.01 * (1 + w), 9);
+    expect(r.hasTradeMinute).toBe(false);
   });
 });
 
 describe("crossReference", () => {
   it("divides USD prices and widens the band consistently", () => {
-    const b: Reference = { price: 2, candleTs: 0, ageSec: 10, low: 1.9, high: 2.1, hasTradeMinute: true };
-    const q: Reference = { price: 0.5, candleTs: 60, ageSec: 30, low: 0.49, high: 0.51, hasTradeMinute: true };
+    const b: Reference = { price: 2, candleTs: 0, ageSec: 10, low: 1.9, high: 2.1, hasTradeMinute: true, bandSource: "candle" };
+    const q: Reference = { price: 0.5, candleTs: 60, ageSec: 30, low: 0.49, high: 0.51, hasTradeMinute: true, bandSource: "candle" };
     const x = crossReference(b, q);
     expect(x.price).toBeCloseTo(4, 12);
     expect(x.low).toBeCloseTo(1.9 / 0.51, 12);
@@ -146,7 +161,7 @@ describe("crossReference", () => {
 });
 
 describe("computeMetrics: hand-computed examples", () => {
-  const ref = (price: number, low = price, high = price): Reference => ({ price, low, high, candleTs: 0, ageSec: 20, hasTradeMinute: true });
+  const ref = (price: number, low = price, high = price): Reference => ({ price, low, high, candleTs: 0, ageSec: 20, hasTradeMinute: true, bandSource: "candle" });
 
   it("buy: paid 1% above the reference = +100 bps", () => {
     // buy 1000 TOKEN for 10.1 SOL; reference 0.01 SOL/TOKEN; SOL = $200
@@ -189,11 +204,11 @@ describe("computeMetrics: hand-computed examples", () => {
 
   it("outside-band needs a trade-minute candle and must exceed the fee allowance", () => {
     const o = orient({ sold: leg(USDC_MINT, 101), bought: leg(TOKEN, 100) }); // fill 1.01
-    const noMinute: Reference = { price: 1, low: 1, high: 1, candleTs: 0, ageSec: 30, hasTradeMinute: false };
+    const noMinute: Reference = { price: 1, low: 1, high: 1, candleTs: 0, ageSec: 30, hasTradeMinute: false, bandSource: "age-widened" };
     const m1 = computeMetrics({ o, ref: noMinute, quoteUsd: 1, solUsd: 1, swap: noFees, poolReserveUsd: null, allowanceBps: 0 });
     expect(m1.beyondBandBps).toBeCloseTo(100, 9);
     expect(m1.outsideBand).toBe(false); // no candle for the trade's minute => no evidence
-    const withMinute: Reference = { ...noMinute, hasTradeMinute: true };
+    const withMinute: Reference = { ...noMinute, hasTradeMinute: true, bandSource: "candle" };
     expect(computeMetrics({ o, ref: withMinute, quoteUsd: 1, solUsd: 1, swap: noFees, poolReserveUsd: null, allowanceBps: 50 }).outsideBand).toBe(true);
     expect(computeMetrics({ o, ref: withMinute, quoteUsd: 1, solUsd: 1, swap: noFees, poolReserveUsd: null, allowanceBps: 130 }).outsideBand).toBe(false);
   });
@@ -210,13 +225,31 @@ describe("computeMetrics: hand-computed examples", () => {
       ref: ref(0.01),
       quoteUsd: 150,
       solUsd: 150,
-      swap: { baseFeeLamports: 5000, priorityFeeLamports: 15346, jitoTipLamports: 100000, otherTransferLamports: 1_000_000 },
+      swap: { baseFeeLamports: 5000, priorityFeeLamports: 15346, jitoTipLamports: 100000, outsideFees: [leg(SOL_MINT, 0.001, 9)] },
       poolReserveUsd: null,
     });
     expect(m.networkFeeUsd).toBeCloseTo(5000e-9 * 150, 12);
     expect(m.priorityFeeUsd).toBeCloseTo(15346e-9 * 150, 12);
-    expect(m.tipsUsd).toBeCloseTo(1_100_000e-9 * 150, 12);
-    expect(m.feesUsd).toBeCloseTo(1_120_346e-9 * 150, 12);
+    expect(m.tipsUsd).toBeCloseTo(100_000e-9 * 150, 12);
+    expect(m.feesUsd).toBeCloseTo(120_346e-9 * 150, 12);
+    expect(m.outsideFeeUsd).toBeCloseTo(0.001 * 150, 12);
+  });
+
+  it("fees are unknown (null), not $0, when there is no SOL price", () => {
+    const o = orient({ sold: leg(USDC_MINT, 10), bought: leg(TOKEN, 100) });
+    const m = computeMetrics({ o, ref: ref(0.1), quoteUsd: 1, solUsd: null, swap: { ...noFees, baseFeeLamports: 5000, outsideFees: [leg(SOL_MINT, 0.001, 9)] }, poolReserveUsd: null });
+    expect(m.feesUsd).toBeNull();
+    expect(m.networkFeeUsd).toBeNull();
+    expect(m.outsideFeeUsd).toBeNull();
+    expect(m.allInCostUsd).toBeNull();
+  });
+
+  it("outside-pool fees in the base or quote token are valued at the reference", () => {
+    // buy 100 TOKEN for 10.02 USDC at ref 0.1; fee 0.02 USDC (quote) + 1 TOKEN (base)
+    const o = orient({ sold: leg(USDC_MINT, 10), bought: leg(TOKEN, 100) });
+    const m = computeMetrics({ o, ref: ref(0.1), quoteUsd: 1, solUsd: 100, swap: { ...noFees, outsideFees: [leg(USDC_MINT, 0.02), leg(TOKEN, 1)] }, poolReserveUsd: null });
+    expect(m.outsideFeeUsd).toBeCloseTo(0.02 + 0.1, 12);
+    expect(m.allInCostUsd).toBeCloseTo(m.costUsd + 0.12, 12);
   });
 
   it("real fixture: Orca SOL -> USDC fill vs a CoinGecko arrival candle", () => {
